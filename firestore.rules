@@ -1,0 +1,197 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Assumed Data Model
+    // ===============================================================
+    //
+    // This security rules file assumes the following data structures:
+    //
+    // Collection: users
+    // Document ID: {uid} (Firebase Auth UID)
+    // Note: Contains NO PII (no email, phone, address, or credentials).
+    // Fields:
+    //   - displayName: string (required, 1..64 chars) - Public survivor display name
+    //   - coins: number (required, 0..10000000) - Current CryptoCoins balance
+    //   - unlockedCharacters: list<string> (required, 1..8 items, subset of valid CharacterId enum)
+    //   - selectedCharacter: string (required, valid CharacterId, must be in unlockedCharacters)
+    //   - unlockedHats: list<string> (required, 0..200 items) - Unlocked hat IDs
+    //   - equippedHatId: string | null (required, null or 1..64 chars and in unlockedHats)
+    //   - highScore: int (required, 0..100000000, monotonically non-decreasing on update)
+    //   - bestTimeSeconds: int (required, 0..86400, monotonically non-decreasing on update)
+    //   - maxDamageToToro: int (required, 0..1000000000, monotonically non-decreasing on update)
+    //   - labLevels: map (required, keys subset of LabUpgradeId enum, integer values 0..maxLevel)
+    //
+    // Access Patterns:
+    //   - Global leaderboards query `users` with `orderBy('maxDamageToToro', 'desc'), limit(10)`
+    //     and `orderBy('bestTimeSeconds', 'desc'), limit(10)` for both signed-in and guest visitors.
+    //   - Authenticated users read (`get`) and write (`create`/`update` via `setDoc(..., { merge: true })`)
+    //     ONLY their own `users/{uid}` document.
+    //   - Document deletion is disabled from client SDKs.
+    //   - All other collections and subcollections are denied by default.
+    //
+    // ===============================================================
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function isValidList(listVal, minSize, maxSize) {
+      return listVal is list && listVal.size() >= minSize && listVal.size() <= maxSize;
+    }
+
+    function validCharacters() {
+      return [
+        'STANDARD',
+        'ROOT',
+        'PROXY',
+        'MORCILLITA',
+        'CRYPTO',
+        'SPECTRE',
+        'OVERCLOCK',
+        'KERNEL_X'
+      ];
+    }
+
+    function validLabUpgradeIds() {
+      return [
+        'HULL_ARMOR',
+        'CPU_OVERCLOCK',
+        'DATA_MAGNET',
+        'TURBO_SERVOS',
+        'CRYPTO_MINING',
+        'TACTICAL_DICE'
+      ];
+    }
+
+    function isValidLabLevel(labMap, key, maxLevel) {
+      return !(key in labMap) ||
+        (labMap[key] is int && labMap[key] >= 0 && labMap[key] <= maxLevel);
+    }
+
+    function isValidLabLevels(labMap) {
+      return labMap is map &&
+        labMap.keys().hasOnly(validLabUpgradeIds()) &&
+        isValidLabLevel(labMap, 'HULL_ARMOR', 8) &&
+        isValidLabLevel(labMap, 'CPU_OVERCLOCK', 8) &&
+        isValidLabLevel(labMap, 'DATA_MAGNET', 8) &&
+        isValidLabLevel(labMap, 'TURBO_SERVOS', 8) &&
+        isValidLabLevel(labMap, 'CRYPTO_MINING', 8) &&
+        isValidLabLevel(labMap, 'TACTICAL_DICE', 5);
+    }
+
+    function isValidEquippedHat(data) {
+      return data.equippedHatId == null ||
+        (data.equippedHatId is string &&
+         data.equippedHatId.size() >= 1 &&
+         data.equippedHatId.size() <= 64 &&
+         data.equippedHatId in data.unlockedHats);
+    }
+
+    // ===============================================================
+    // Domain Validators (Used in BOTH create and update)
+    // ===============================================================
+
+    function isValidUserProfile(data) {
+      let allowedFields = [
+        'displayName',
+        'coins',
+        'unlockedCharacters',
+        'selectedCharacter',
+        'unlockedHats',
+        'equippedHatId',
+        'highScore',
+        'bestTimeSeconds',
+        'maxDamageToToro',
+        'labLevels'
+      ];
+
+      return hasOnlyAllowedFields(allowedFields) &&
+        hasRequiredFields(allowedFields) &&
+        data.displayName is string &&
+        data.displayName.size() >= 1 &&
+        data.displayName.size() <= 64 &&
+        data.coins is number &&
+        data.coins >= 0 &&
+        data.coins <= 10000000 &&
+        isValidList(data.unlockedCharacters, 1, 8) &&
+        data.unlockedCharacters.hasOnly(validCharacters()) &&
+        data.selectedCharacter is string &&
+        data.selectedCharacter in validCharacters() &&
+        data.selectedCharacter in data.unlockedCharacters &&
+        isValidList(data.unlockedHats, 0, 200) &&
+        isValidEquippedHat(data) &&
+        data.highScore is int &&
+        data.highScore >= 0 &&
+        data.highScore <= 100000000 &&
+        data.bestTimeSeconds is int &&
+        data.bestTimeSeconds >= 0 &&
+        data.bestTimeSeconds <= 86400 &&
+        data.maxDamageToToro is int &&
+        data.maxDamageToToro >= 0 &&
+        data.maxDamageToToro <= 1000000000 &&
+        isValidLabLevels(data.labLevels);
+    }
+
+    function isMonotonicRecordUpdate() {
+      return (!('maxDamageToToro' in resource.data) ||
+              !(resource.data.maxDamageToToro is int) ||
+              request.resource.data.maxDamageToToro >= resource.data.maxDamageToToro) &&
+             (!('bestTimeSeconds' in resource.data) ||
+              !(resource.data.bestTimeSeconds is int) ||
+              request.resource.data.bestTimeSeconds >= resource.data.bestTimeSeconds) &&
+             (!('highScore' in resource.data) ||
+              !(resource.data.highScore is int) ||
+              request.resource.data.highScore >= resource.data.highScore);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    match /users/{uid} {
+      // Owner can read their own profile document directly
+      allow get: if isOwner(uid);
+
+      // Public leaderboard queries (top Toro damage & top survival time)
+      // Explicitly bounded by limit <= 20 to prevent full-collection scraping.
+      // Safe because `users/{uid}` stores zero PII (enforced by schema allowlist).
+      allow list: if request.query.limit is int &&
+                     request.query.limit > 0 &&
+                     request.query.limit <= 20;
+
+      // Only the authenticated owner may create or update their own document,
+      // with full schema, type, enum, size, and monotonicity validation.
+      allow create: if isOwner(uid) && isValidUserProfile(request.resource.data);
+      allow update: if isOwner(uid) &&
+                       isValidUserProfile(request.resource.data) &&
+                       isMonotonicRecordUpdate();
+
+      // Client-side deletion is disabled
+      allow delete: if false;
+    }
+
+    // Default deny all other collections and subcollections
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
